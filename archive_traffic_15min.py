@@ -10,7 +10,10 @@ Production-ready, zero-server archiver pulling:
 
 All credentials are read strictly from environment variables (never hardcoded):
   - TOMTOM_API_KEY
-  - SMARTERROADS_TOKEN
+  - SMARTERROADS_TOKENS_JSON (JSON object mapping feed keys to per-dataset tokens)
+  - SMARTERROADS_TOKEN_ROAD_CLOSURES / _WORK_ZONES / _INCIDENTS /
+    _PLANNED_EVENTS / _TRAFFIC_SENSORS (optional per-feed overrides)
+  - SMARTERROADS_TOKEN (fallback when a feed-specific token is not provided)
   - DATABASE_URL (optional Postgres/Supabase DSN; defaults to SQLite)
   - TOMTOM_DAILY_CAP (default: 2000; 6 corridors * 96 bins/day = 576 calls/day)
   - ARCHIVE_DIR (default: ./traffic_archive)
@@ -28,6 +31,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, quote_plus
 from zoneinfo import ZoneInfo
 
 try:
@@ -114,6 +118,15 @@ SMARTERROADS_FEEDS = {
         "path": "/trafficSensor/detectorTMDD/current/trafficSensor_tmdd.xml",
         "format": "tmdd_xml",
     },
+}
+
+# Optional per-feed env vars. JSON keys and SMARTERROADS_FEEDS keys match.
+SMARTERROADS_FEED_TOKEN_ENV = {
+    "road_closures": "SMARTERROADS_TOKEN_ROAD_CLOSURES",
+    "work_zones": "SMARTERROADS_TOKEN_WORK_ZONES",
+    "incidents": "SMARTERROADS_TOKEN_INCIDENTS",
+    "planned_events": "SMARTERROADS_TOKEN_PLANNED_EVENTS",
+    "traffic_sensors": "SMARTERROADS_TOKEN_TRAFFIC_SENSORS",
 }
 
 DEFAULT_TOMTOM_DAILY_CAP = int(os.getenv("TOMTOM_DAILY_CAP", "2000"))
@@ -597,15 +610,102 @@ def _parse_tmdd_xml(raw_bytes: bytes, feed_name: str, bin_utc: str, bin_et: str,
     return rows
 
 
+def _env_token(name: str) -> str:
+    return os.getenv(name, "").strip()
+
+
+def load_smarterroads_tokens_json() -> dict[str, str]:
+    """Parse SMARTERROADS_TOKENS_JSON. Never logs the secret payload."""
+    raw = _env_token("SMARTERROADS_TOKENS_JSON")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        log.error(
+            "SMARTERROADS_TOKENS_JSON is invalid JSON; ignoring it and using "
+            "per-feed env vars or SMARTERROADS_TOKEN if available."
+        )
+        return {}
+    if not isinstance(parsed, dict):
+        log.error(
+            "SMARTERROADS_TOKENS_JSON must be a JSON object mapping feed keys "
+            "to tokens; ignoring it."
+        )
+        return {}
+
+    tokens: dict[str, str] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str):
+            continue
+        if not isinstance(value, str):
+            log.warning(
+                "SMARTERROADS_TOKENS_JSON entry for %s is not a string; skipping it.",
+                key,
+            )
+            continue
+        token = value.strip()
+        if token:
+            tokens[key] = token
+    return tokens
+
+
+def resolve_smarterroads_token(
+    feed_name: str,
+    json_tokens: Optional[dict[str, str]] = None,
+) -> str:
+    """
+    Resolve the token for one SmarterRoads feed.
+
+    Precedence:
+      1. Per-feed env var (e.g. SMARTERROADS_TOKEN_ROAD_CLOSURES)
+      2. SMARTERROADS_TOKENS_JSON[feed_name]
+      3. SMARTERROADS_TOKEN fallback
+    """
+    env_name = SMARTERROADS_FEED_TOKEN_ENV.get(feed_name)
+    if env_name:
+        per_feed = _env_token(env_name)
+        if per_feed:
+            return per_feed
+
+    if json_tokens is None:
+        json_tokens = load_smarterroads_tokens_json()
+    json_token = (json_tokens.get(feed_name) or "").strip()
+    if json_token:
+        return json_token
+
+    return _env_token("SMARTERROADS_TOKEN")
+
+
+def redact_secrets(text: str, secrets: list[str]) -> str:
+    """Remove raw and URL-encoded secret values from log/error text."""
+    redacted = text
+    for secret in secrets:
+        if not secret:
+            continue
+        variants = {secret, quote(secret, safe=""), quote_plus(secret)}
+        for variant in variants:
+            if variant:
+                redacted = redacted.replace(variant, "***")
+    return redacted
+
+
 def collect_smarterroads(
     store: TrafficStore,
-    token: str,
     bin_utc_dt: datetime,
     run_utc: str,
     day_utc: str,
 ) -> tuple[int, int]:
-    if not token:
-        log.warning("SMARTERROADS_TOKEN missing; skipping SmarterRoads collection.")
+    json_tokens = load_smarterroads_tokens_json()
+    feed_tokens = {
+        feed_name: resolve_smarterroads_token(feed_name, json_tokens)
+        for feed_name in SMARTERROADS_FEEDS
+    }
+    if not any(feed_tokens.values()):
+        log.warning(
+            "No SmarterRoads tokens found (SMARTERROADS_TOKENS_JSON, per-feed "
+            "SMARTERROADS_TOKEN_* vars, or SMARTERROADS_TOKEN); skipping collection."
+        )
         return 0, 0
 
     bin_utc = bin_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -615,10 +715,21 @@ def collect_smarterroads(
 
     calls_made = 0
     total_saved = 0
+    known_secrets = [token for token in feed_tokens.values() if token]
     for feed_name, meta in SMARTERROADS_FEEDS.items():
+        token = feed_tokens.get(feed_name, "")
+        if not token:
+            log.warning("[SmarterRoads] No token for %s; skipping feed.", feed_name)
+            store.log_api_call(
+                run_utc, day_utc, "smarterroads", feed_name, None, 0, 0,
+                "skipped: missing feed token",
+            )
+            continue
+
         url = f"{SMARTERROADS_BASE}{meta['path']}"
         calls_made += 1
         try:
+            # Pass token via params so bcrypt-style $2b$10$... values are URL-encoded.
             resp = requests.get(
                 url,
                 params={"token": token},
@@ -645,10 +756,11 @@ def collect_smarterroads(
                 f"bbox_matches={len(rows)}",
             )
         except Exception as exc:
-            log.error("[SmarterRoads] %s failed: %s", feed_name, exc)
+            safe_err = redact_secrets(str(exc), known_secrets)
+            log.error("[SmarterRoads] %s failed: %s", feed_name, safe_err)
             store.log_api_call(
                 run_utc, day_utc, "smarterroads", feed_name, None, 1, 0,
-                f"error: {exc}",
+                f"error: {safe_err}",
             )
 
     return calls_made, total_saved
@@ -682,7 +794,6 @@ def main() -> int:
         )
         sr_calls, sr_saved = collect_smarterroads(
             store,
-            os.getenv("SMARTERROADS_TOKEN", "").strip(),
             bin_utc_dt,
             run_utc,
             day_utc,

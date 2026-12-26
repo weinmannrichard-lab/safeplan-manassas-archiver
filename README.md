@@ -9,7 +9,22 @@ Add these in **Settings → Secrets and variables → Actions**:
 | Secret | Purpose |
 | --- | --- |
 | `TOMTOM_API_KEY` | TomTom Flow Segment Data API key |
-| `SMARTERROADS_TOKEN` | VDOT SmarterRoads feed token |
+| `SMARTERROADS_TOKEN` | Fallback VDOT SmarterRoads token used when a feed-specific token is not set |
+| `SMARTERROADS_TOKENS_JSON` | JSON object of distinct per-dataset SmarterRoads tokens |
+
+`SMARTERROADS_TOKENS_JSON` maps these feed keys to each dataset's `$2b$10$...` token:
+
+```json
+{
+  "road_closures": "$2b$10$...",
+  "work_zones": "$2b$10$...",
+  "incidents": "$2b$10$...",
+  "planned_events": "$2b$10$...",
+  "traffic_sensors": "$2b$10$..."
+}
+```
+
+Optional per-feed environment variables (`SMARTERROADS_TOKEN_ROAD_CLOSURES`, `SMARTERROADS_TOKEN_WORK_ZONES`, `SMARTERROADS_TOKEN_INCIDENTS`, `SMARTERROADS_TOKEN_PLANNED_EVENTS`, `SMARTERROADS_TOKEN_TRAFFIC_SENSORS`) override the JSON mapping for a single feed.
 
 Optional: `DATABASE_URL` (Postgres/Supabase). If omitted, the workflow stores SQLite under `traffic_archive/` and commits it back to the repo.
 
