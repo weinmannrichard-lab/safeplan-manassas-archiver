@@ -1,0 +1,78 @@
+# Save this file in your GitHub repository as:
+#   .github/workflows/manassas_traffic_archiver.yml
+#
+# Required Repository Secrets (Settings -> Secrets and variables -> Actions):
+#   - TOMTOM_API_KEY
+#   - SMARTERROADS_TOKEN
+# Optional Secret:
+#   - DATABASE_URL  (Postgres / Supabase connection string; if omitted, uses SQLite committed to repo)
+
+name: SafePlan Manassas 15-Min Traffic Archiver
+
+on:
+  schedule:
+    # Runs every 15 minutes UTC (aligned to :00, :15, :30, :45)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: manassas-traffic-archiver
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install requests python-dotenv pandas pyarrow psycopg2-binary
+
+      - name: Run 15-minute archiver
+        env:
+          TOMTOM_API_KEY: ${{ secrets.TOMTOM_API_KEY }}
+          SMARTERROADS_TOKEN: ${{ secrets.SMARTERROADS_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TOMTOM_DAILY_CAP: "2000"
+          ARCHIVE_DIR: "./traffic_archive"
+        run: python3 archive_traffic_15min.py
+
+      - name: Generate 15-min, 30-min & 1-hr rollups (CSV + JSON)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python3 export_time_bins.py --db ./traffic_archive/manassas_traffic.db --out-dir ./traffic_archive/exports
+
+      - name: Commit updated SQLite/Parquet/exports (when not using external DATABASE_URL)
+        if: env.HAS_DB_URL == 'false'
+        env:
+          HAS_DB_URL: ${{ secrets.DATABASE_URL != '' }}
+        run: |
+          git config user.name "safeplan-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add traffic_archive/
+          if git diff --cached --quiet; then
+            echo "No new rows to commit."
+          else
+            git commit -m "chore(data): archive Manassas 15-min traffic bin $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
+
+      - name: Upload rollup exports artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manassas-traffic-rollups-${{ github.run_id }}
+          path: traffic_archive/exports/
+          retention-days: 14
