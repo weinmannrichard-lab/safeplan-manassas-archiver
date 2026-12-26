@@ -3,7 +3,8 @@
 #
 # Required Repository Secrets (Settings -> Secrets and variables -> Actions):
 #   - TOMTOM_API_KEY
-#   - SMARTERROADS_TOKEN
+#   - SMARTERROADS_TOKEN          (fallback if a feed-specific token is missing)
+#   - SMARTERROADS_TOKENS_JSON    (JSON object of per-dataset SmarterRoads tokens)
 # Optional Secret:
 #   - DATABASE_URL  (Postgres / Supabase connection string; if omitted, uses SQLite committed to repo)
 
@@ -45,6 +46,7 @@ jobs:
         env:
           TOMTOM_API_KEY: ${{ secrets.TOMTOM_API_KEY }}
           SMARTERROADS_TOKEN: ${{ secrets.SMARTERROADS_TOKEN }}
+          SMARTERROADS_TOKENS_JSON: ${{ secrets.SMARTERROADS_TOKENS_JSON }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           TOMTOM_DAILY_CAP: "2000"
           ARCHIVE_DIR: "./traffic_archive"
