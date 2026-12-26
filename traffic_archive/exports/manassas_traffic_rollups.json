@@ -1,0 +1,14 @@
+{
+  "metadata": {
+    "generated_utc": "2026-12-26T19:17:25Z",
+    "bin_sizes_minutes": [
+      15,
+      30,
+      60
+    ],
+    "percentile_definition": "p50/p85/p95_interval_avg_speed_mph are rolling interval-average speed percentiles across archived segment interval averages (4-bin 1-hr rolling window for bin_minutes=15; intra-bin samples for bin_minutes=30 and 60), NOT individual-vehicle spot speeds.",
+    "congestion_ratio_definition": "currentTravelTime / freeFlowTravelTime (Travel Time Index).",
+    "row_count": 0
+  },
+  "data": []
+}
